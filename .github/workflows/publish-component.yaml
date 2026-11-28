@@ -1,52 +1,255 @@
-name: publish-component
+name: release
 
 on:
-  workflow_dispatch:
-  push:
-    tags: ["v*"]
+  schedule:
+    - cron: "0 16 * * *"
+    - cron: "0 17 * * *"
+  workflow_dispatch: {}
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  gate:
+    runs-on: windows-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if ($env:EVENT_NAME -ne "schedule") {
+            "run=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $pacificZone = [System.TimeZoneInfo]::FindSystemTimeZoneById("Pacific Standard Time")
+          $pacificNow = [System.TimeZoneInfo]::ConvertTimeFromUtc([System.DateTime]::UtcNow, $pacificZone)
+
+          if ($pacificNow.Hour -eq 9) {
+            "run=true" >> $env:GITHUB_OUTPUT
+          }
+          else {
+            "run=false" >> $env:GITHUB_OUTPUT
+          }
+
+  test:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    uses: ./.github/workflows/verify.yaml
+
+  release:
+    needs: [gate, test]
+    if: needs.gate.outputs.run == 'true' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
     permissions:
-      contents: read
-      packages: write
-      id-token: write
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e .
-      - id: component
+
+      - name: Install release tools
+        shell: pwsh
         run: |
-          cactus download wasm-component --out .
-          version=$(python3 -c "from cactus.agent.fetch import ENGINE_VERSION; print(ENGINE_VERSION)")
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${{ github.repository_owner }}/cactus-runtime-component" >> "$GITHUB_OUTPUT"
-      - uses: oras-project/setup-oras@v1
-      - uses: sigstore/cosign-installer@v3
-      - run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io --username "${{ github.actor }}" --password-stdin
-      - id: push
-        working-directory: wasm-component
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "Could not upgrade pip." }
+          python -m pip install build twine
+          if ($LASTEXITCODE -ne 0) { throw "Could not install build and twine." }
+
+      - name: Determine next version
+        id: version
+        shell: pwsh
         run: |
-          image="${{ steps.component.outputs.image }}"
-          version="${{ steps.component.outputs.version }}"
-          digest=$(oras push "$image:$version,latest" \
-            --artifact-type application/vnd.wasm.component.v1+wasm \
-            --annotation "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --annotation "org.opencontainers.image.version=$version" \
-            --annotation "org.opencontainers.image.title=cactus.component.wasm" \
-            --format go-template='{{.digest}}' \
-            cactus.component.wasm:application/vnd.wasm.component.v1+wasm \
-            cactus.wit:text/plain)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "published $image:$version@$digest"
-      - run: cosign sign --yes "${{ steps.component.outputs.image }}@${{ steps.push.outputs.digest }}"
-      - run: |
-          cosign verify "${{ steps.component.outputs.image }}@${{ steps.push.outputs.digest }}" \
-            --certificate-identity-regexp '^https://github.com/${{ github.repository }}/' \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          $ErrorActionPreference = "Stop"
+
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Could not read HEAD commit." }
+
+          $tags = @(git tag --list "v*" --sort=-v:refname)
+          if ($LASTEXITCODE -ne 0) { throw "Could not read Git tags." }
+          $last = if ($tags.Count -gt 0) { [string]$tags[0] } else { "" }
+
+          $lastVersion = ""
+          $source = ""
+          if (-not [string]::IsNullOrWhiteSpace($last)) {
+            $lastVersion = $last -replace '^v', ''
+            $tagRef = "$($last)^{commit}"
+            $source = (git rev-parse $tagRef).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Could not resolve latest release tag: $last" }
+
+            if ($source -ne $head) {
+              $lastSubject = (git log -1 --format=%s $last).Trim()
+              if ($LASTEXITCODE -ne 0) { throw "Could not read latest tag commit message." }
+              if ($lastSubject -eq "chore: release $lastVersion") {
+                $parentRef = "$($last)^"
+                $source = (git rev-parse $parentRef).Trim()
+                if ($LASTEXITCODE -ne 0) { throw "Could not resolve parent of latest release tag." }
+              }
+            }
+          }
+
+          if ($source -eq $head) {
+            "skip=true" >> $env:GITHUB_OUTPUT
+            Write-Host "HEAD already has a release tag; skipping release."
+            exit 0
+          }
+
+          $published = ""
+          try {
+            $pypi = Invoke-RestMethod -Uri "https://pypi.org/pypi/cactus-compute/json" -TimeoutSec 30
+            $published = [string]$pypi.info.version
+          }
+          catch {
+            Write-Warning "Could not read the latest PyPI version: $($_.Exception.Message)"
+          }
+
+          $current = [version]"0.0.0"
+          foreach ($candidate in @($lastVersion, $published)) {
+            if (-not [string]::IsNullOrWhiteSpace($candidate) -and $candidate -match '^\d+\.\d+\.\d+$') {
+              $candidateVersion = [version]$candidate
+              if ($candidateVersion -gt $current) { $current = $candidateVersion }
+            }
+          }
+
+          $projectText = Get-Content -Path "pyproject.toml" -Raw
+          $declaredMatch = [regex]::Match($projectText, '(?m)^version\s*=\s*"([^"]+)"\s*$')
+          if (-not $declaredMatch.Success) { throw "Could not find project version in pyproject.toml." }
+          $declared = $declaredMatch.Groups[1].Value
+          if ($declared -notmatch '^\d+\.\d+\.\d+$') { throw "Unsupported version format in pyproject.toml: $declared" }
+
+          $declaredVersion = [version]$declared
+          if ($declaredVersion -gt $current) {
+            $next = $declared
+          }
+          else {
+            $next = "{0}.{1}.{2}" -f $current.Major, $current.Minor, ($current.Build + 1)
+          }
+
+          "next=$next" >> $env:GITHUB_OUTPUT
+          Write-Host "Next version: $next"
+
+      - name: Update package version
+        if: steps.version.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          NEXT_VERSION: ${{ steps.version.outputs.next }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $next = $env:NEXT_VERSION
+          if ([string]::IsNullOrWhiteSpace($next)) { throw "NEXT_VERSION is empty." }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $projectPath = Join-Path $PWD "pyproject.toml"
+          $projectText = [System.IO.File]::ReadAllText($projectPath)
+          $projectRegex = [regex]::new('(?m)^version\s*=\s*"[^"]+"(?=\r?$)')
+          if ($projectRegex.Matches($projectText).Count -ne 1) { throw "Expected exactly one project version in pyproject.toml." }
+          $projectText = $projectRegex.Replace($projectText, ('version = "{0}"' -f $next), 1)
+          [System.IO.File]::WriteAllText($projectPath, $projectText, $utf8NoBom)
+
+          $initPath = Join-Path $PWD "cactus/__init__.py"
+          $initText = [System.IO.File]::ReadAllText($initPath)
+          $initRegex = [regex]::new('(?m)^__version__\s*=\s*"[^"]+"(?=\r?$)')
+          if ($initRegex.Matches($initText).Count -ne 1) { throw "Expected exactly one __version__ in cactus/__init__.py." }
+          $initText = $initRegex.Replace($initText, ('__version__ = "{0}"' -f $next), 1)
+          [System.IO.File]::WriteAllText($initPath, $initText, $utf8NoBom)
+
+      - name: Verify pinned engine wheels
+        if: steps.version.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          python -m pip install huggingface_hub
+          if ($LASTEXITCODE -ne 0) { throw "Could not install huggingface_hub." }
+
+          @'
+          from cactus.agent import fetch
+          missing = fetch.unpublished_engine_wheels()
+          if missing:
+              raise SystemExit("engine wheels missing from the Hub, refusing to publish:\n  "
+                               + "\n  ".join(missing))
+          print("every pinned engine is published")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Pinned engine wheel verification failed." }
+
+      - name: Build Python distributions
+        if: steps.version.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          python -m build
+          if ($LASTEXITCODE -ne 0) { throw "Python package build failed." }
+
+      - name: Validate distributions
+        if: steps.version.outputs.skip != 'true'
+        shell: pwsh
+        run: |
+          $artifacts = @(Get-ChildItem -Path "dist" -File | ForEach-Object { $_.FullName })
+          if ($artifacts.Count -eq 0) { throw "No distribution files were created in dist/." }
+          python -m twine check @artifacts
+          if ($LASTEXITCODE -ne 0) { throw "Twine distribution validation failed." }
+
+      - name: Publish to PyPI (official repository only)
+        id: publish
+        if: steps.version.outputs.skip != 'true'
+        shell: pwsh
+        env:
+          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if ($env:GITHUB_REPOSITORY -ne "cactus-compute/cactus") {
+            "published=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Fork detected. Build completed; PyPI publication and release tagging are skipped."
+            exit 0
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:PYPI_TOKEN)) {
+            throw "PYPI_TOKEN is missing from repository secrets."
+          }
+
+          $env:TWINE_USERNAME = "__token__"
+          $env:TWINE_PASSWORD = $env:PYPI_TOKEN
+          $artifacts = @(Get-ChildItem -Path "dist" -File | ForEach-Object { $_.FullName })
+          python -m twine upload --non-interactive --skip-existing @artifacts
+          if ($LASTEXITCODE -ne 0) { throw "PyPI upload failed." }
+
+          "published=true" >> $env:GITHUB_OUTPUT
+
+      - name: Commit release metadata and push tag
+        if: steps.publish.outputs.published == 'true'
+        shell: pwsh
+        env:
+          NEXT_VERSION: ${{ steps.version.outputs.next }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add pyproject.toml cactus/__init__.py
+          if ($LASTEXITCODE -ne 0) { throw "Could not stage release metadata." }
+
+          git diff --cached --quiet
+          $diffExitCode = $LASTEXITCODE
+          if ($diffExitCode -eq 1) {
+            git commit -m "chore: release $env:NEXT_VERSION"
+            if ($LASTEXITCODE -ne 0) { throw "Could not commit release metadata." }
+          }
+          elseif ($diffExitCode -ne 0) {
+            throw "Could not inspect staged release metadata."
+          }
+
+          $tag = "v$env:NEXT_VERSION"
+          git tag $tag
+          if ($LASTEXITCODE -ne 0) { throw "Could not create tag $tag." }
+
+          git push origin $tag
+          if ($LASTEXITCODE -ne 0) { throw "Could not push tag $tag." }
